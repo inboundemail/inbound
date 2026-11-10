@@ -359,7 +359,17 @@ export const auth = betterAuth({
 	databaseHooks: {
 		user: {
 			create: {
-				before: async (user) => {
+				before: async (user, ctx) => {
+					const signupsOpen =
+						process.env.INBOUND_SIGNUPS_OPEN === "true" ||
+						process.env.NODE_ENV === "development" ||
+						process.env.INBOUND_LOCAL_DEV === "true";
+					if (!signupsOpen && ctx?.path !== "/admin/create-user") {
+						console.log(`🚫 Signups paused, blocked: ${user.email}`);
+						throw new APIError("FORBIDDEN", {
+							message: "New signups are paused right now.",
+						});
+					}
 					if (user.email && (await isBlockedEmailDomain(user.email))) {
 						console.log(
 							`🚫 Blocked user creation from banned domain: ${user.email}`,
