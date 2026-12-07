@@ -100,6 +100,13 @@
       "href": "https://inbound.new"
     }
   },
+  "banner": {
+    "content": "**Inbound is shutting down on January 6, 2027.** [Migrate to nightmail.dev](https://nightmail.dev/docs/migrate-from-inbound)",
+    "color": {
+      "light": "#6B4FD9",
+      "dark": "#6B4FD9"
+    }
+  },
   "footer": {
     "socials": {
       "github": "https://github.com/r44vc0rp/inbound"

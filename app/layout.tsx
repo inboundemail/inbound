@@ -7,6 +7,7 @@ import Script from "next/script";
 import { OPENAI_ADS_PIXEL_ID } from "@/lib/analytics/openai-ads";
 import { NuqsAdapter } from "nuqs/adapters/next/app";
 import { QueryProvider } from "@/components/providers/query-provider";
+import { SiteShutdownBanner } from "@/components/shutdown-banner";
 
 const outfit = Outfit({
 	variable: "--font-outfit",
@@ -246,6 +247,7 @@ export default function RootLayout({
 					}}
 				/>
 
+				<SiteShutdownBanner />
 				<NuqsAdapter>
 					<QueryProvider>
 						<AutumnProvider
