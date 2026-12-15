@@ -7,13 +7,18 @@
  * Cost savings: ~$165/month (eliminated 1,652 CloudWatch alarms)
  */
 
-import { and, count, eq, gte, inArray, or, sql } from "drizzle-orm";
+import { and, count, eq, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { db } from "@/lib/db";
-import { emailDeliveryEvents, sentEmails, sesTenants } from "@/lib/db/schema";
 import {
+	DELIVERY_EVENT_ACTIONS,
+	emailDeliveryEvents,
+	sentEmails,
+	sesTenants,
+} from "@/lib/db/schema";
+import {
+	buildSesComplaintReport,
 	countUniqueDeliveryEvents,
 	insertDeliveryEventOnce,
-	normalizeDeliveryEventRecipient,
 } from "@/lib/email-management/delivery-event-dedupe";
 
 // Rate thresholds for tenant alerting and automatic suspension
@@ -75,6 +80,7 @@ export const WARNING_MINIMUMS = {
 
 // Time window for rate calculation (24 hours)
 const RATE_WINDOW_HOURS = 24;
+const COMPLAINT_CLAIM_MS = 30_000;
 
 export interface TenantRates {
 	tenantId: string;
@@ -99,19 +105,22 @@ export interface RateAlert {
 	tenantId: string;
 }
 
-/**
- * Store an SES event (bounce or complaint) in the database
- */
-export async function storeSESEvent(params: {
-	eventType: "bounce" | "complaint";
+type SesReputationEvent = {
 	configurationSetName: string;
 	messageId: string;
-	recipient: string;
-	bounceType?: string;
-	bounceSubType?: string;
-	diagnosticCode?: string;
 	timestamp: Date;
-}): Promise<{ success: boolean; eventId?: string; error?: string }> {
+} & (
+	| {
+			eventType: "bounce";
+			recipient: string;
+			bounceType?: string;
+			bounceSubType?: string;
+			diagnosticCode?: string;
+	  }
+	| { eventType: "complaint"; feedbackId: string; recipients: string[] }
+);
+
+export async function storeSESEvent(params: SesReputationEvent) {
 	try {
 		// Look up tenant by configuration set name
 		const [tenant] = await db
@@ -124,40 +133,76 @@ export async function storeSESEvent(params: {
 			.where(eq(sesTenants.configurationSetName, params.configurationSetName))
 			.limit(1);
 
-		// Determine bounce type classification
-		let bounceTypeClassified = params.bounceType;
-		if (params.eventType === "bounce" && !bounceTypeClassified) {
-			bounceTypeClassified = "unknown";
-		}
-
-		const storedEvent = await insertDeliveryEventOnce({
-			eventType: params.eventType,
-			bounceType: bounceTypeClassified,
-			bounceSubType: params.bounceSubType,
-			diagnosticCode: params.diagnosticCode,
-			failedRecipient: params.recipient,
+		const delivery = {
 			originalMessageId: params.messageId,
 			userId: tenant?.userId || null,
 			tenantId: tenant?.id || null,
 			tenantName: tenant?.tenantName || params.configurationSetName,
 			createdAt: params.timestamp,
 			updatedAt: params.timestamp,
+		};
+		if (params.eventType === "complaint") {
+			const report = buildSesComplaintReport(params);
+			const claimedAt = new Date();
+			const [claimed] = await db
+				.insert(emailDeliveryEvents)
+				.values({
+					...delivery,
+					...report,
+					eventType: "complaint",
+					updatedAt: claimedAt,
+					actionTaken: tenant ? null : DELIVERY_EVENT_ACTIONS.NONE,
+					actionTakenAt: tenant ? null : claimedAt,
+				})
+				.onConflictDoUpdate({
+					target: emailDeliveryEvents.id,
+					set: { updatedAt: claimedAt },
+					setWhere: and(
+						isNull(emailDeliveryEvents.actionTakenAt),
+						lt(
+							emailDeliveryEvents.updatedAt,
+							new Date(claimedAt.getTime() - COMPLAINT_CLAIM_MS),
+						),
+					),
+				})
+				.returning({ id: emailDeliveryEvents.id });
+			if (!claimed) {
+				const [existing] = await db
+					.select({ completed: emailDeliveryEvents.actionTakenAt })
+					.from(emailDeliveryEvents)
+					.where(eq(emailDeliveryEvents.id, report.id));
+				if (!existing?.completed)
+					throw new Error("Complaint processing in progress");
+				return { success: true, eventId: report.id, completed: true };
+			}
+			return {
+				success: true,
+				eventId: report.id,
+				claimedAt,
+				completed: !tenant,
+			};
+		}
+
+		const classification = {
+			bounceType: params.bounceType || "unknown",
+			bounceSubType: params.bounceSubType,
+			diagnosticCode: params.diagnosticCode,
+		};
+		const storedEvent = await insertDeliveryEventOnce({
+			...delivery,
+			...classification,
+			eventType: "bounce",
+			failedRecipient: params.recipient,
 		});
 
 		if (!storedEvent.inserted) {
 			await db
 				.update(emailDeliveryEvents)
 				.set({
-					userId: tenant?.userId || null,
-					tenantId: tenant?.id || null,
-					tenantName: tenant?.tenantName || params.configurationSetName,
-					...(params.eventType === "bounce"
-						? {
-								bounceType: bounceTypeClassified,
-								bounceSubType: params.bounceSubType,
-								diagnosticCode: params.diagnosticCode,
-							}
-						: {}),
+					userId: delivery.userId,
+					tenantId: delivery.tenantId,
+					tenantName: delivery.tenantName,
+					...classification,
 					updatedAt: params.timestamp,
 				})
 				.where(eq(emailDeliveryEvents.id, storedEvent.eventId));
@@ -220,6 +265,7 @@ export async function getTenantRates(
 				originalMessageId: emailDeliveryEvents.originalMessageId,
 				dsnEmailId: emailDeliveryEvents.dsnEmailId,
 				failedRecipient: emailDeliveryEvents.failedRecipient,
+				metadata: emailDeliveryEvents.metadata,
 			})
 			.from(emailDeliveryEvents)
 			.where(
@@ -230,16 +276,11 @@ export async function getTenantRates(
 				),
 			);
 
-		const deliveryEventCounts = countUniqueDeliveryEvents(deliveryEvents);
-		const uniqueComplaintRecipients = new Set(
-			deliveryEvents
-				.filter((event) => event.eventType === "complaint")
-				.map((event) => normalizeDeliveryEventRecipient(event.failedRecipient)),
-		).size;
-
-		// SES reputation events are per recipient, so the denominator must be too.
-		const totalBounces = deliveryEventCounts.bounces;
-		const totalComplaints = deliveryEventCounts.complaints;
+		const {
+			bounces: totalBounces,
+			complaints: totalComplaints,
+			uniqueComplaintRecipients,
+		} = countUniqueDeliveryEvents(deliveryEvents);
 		const sendFilter = and(
 			eq(sentEmails.userId, tenant.userId),
 			eq(sentEmails.status, "sent"),
@@ -379,19 +420,13 @@ export function checkRateThresholds(rates: TenantRates): RateAlert[] {
 	return alerts;
 }
 
-/**
- * Process an SES event: store it, calculate rates, and return any alerts
- */
-export async function processSESEvent(params: {
-	eventType: "bounce" | "complaint";
-	configurationSetName: string;
-	messageId: string;
-	recipient: string;
-	bounceType?: string;
-	bounceSubType?: string;
-	diagnosticCode?: string;
-	timestamp: Date;
-}): Promise<{ stored: boolean; alerts: RateAlert[] }> {
+export async function processSESEvent(
+	params: SesReputationEvent,
+	handleAlert: (
+		alert: RateAlert,
+		configurationSetName: string,
+	) => Promise<boolean | null>,
+) {
 	// Store the event
 	const storeResult = await storeSESEvent(params);
 
@@ -399,14 +434,19 @@ export async function processSESEvent(params: {
 		console.error(
 			`❌ processSESEvent - Failed to store event: ${storeResult.error}`,
 		);
-		return { stored: false, alerts: [] };
+		if (params.eventType === "complaint")
+			throw new Error("Could not store SES complaint");
+		return;
 	}
+	if (storeResult.completed) return;
 
 	// Get current rates
 	const rates = await getTenantRates(params.configurationSetName);
 
 	if (!rates) {
-		return { stored: true, alerts: [] };
+		if (params.eventType === "complaint")
+			throw new Error("Could not calculate SES reputation rates");
+		return;
 	}
 
 	// Check thresholds
@@ -423,5 +463,28 @@ export async function processSESEvent(params: {
 		}
 	}
 
-	return { stored: true, alerts };
+	let notified = false;
+	for (const alert of alerts) {
+		const sent = await handleAlert(alert, params.configurationSetName);
+		if (sent === null && params.eventType === "complaint") {
+			throw new Error("Could not complete SES reputation check");
+		}
+		if (sent) notified = true;
+	}
+	if (storeResult.claimedAt) {
+		await db
+			.update(emailDeliveryEvents)
+			.set({
+				actionTaken: notified
+					? DELIVERY_EVENT_ACTIONS.NOTIFIED_USER
+					: DELIVERY_EVENT_ACTIONS.NONE,
+				actionTakenAt: new Date(),
+			})
+			.where(
+				and(
+					eq(emailDeliveryEvents.id, storeResult.eventId),
+					eq(emailDeliveryEvents.updatedAt, storeResult.claimedAt),
+				),
+			);
+	}
 }
