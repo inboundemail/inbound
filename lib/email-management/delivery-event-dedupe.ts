@@ -11,6 +11,7 @@ interface DeliveryEventIdentity {
 	originalMessageId: string | null | undefined;
 	dsnEmailId?: string | null;
 	failedRecipient: string;
+	metadata?: string | null;
 }
 
 export function normalizeDeliveryEventRecipient(recipient: string): string {
@@ -59,11 +60,43 @@ export function buildDeliveryEventId(
 		return null;
 	}
 
+	return hashEventId(identityKey);
+}
+
+function hashEventId(identityKey: string): string {
 	const hash = createHash("sha256")
 		.update(identityKey)
 		.digest("hex")
 		.slice(0, 32);
 	return `evt_${hash}`;
+}
+
+export function buildSesComplaintReport(params: {
+	configurationSetName: string;
+	feedbackId: string;
+	recipients: string[];
+}) {
+	const candidates = [
+		...new Set(
+			params.recipients.map(normalizeDeliveryEventRecipient).filter(Boolean),
+		),
+	];
+	const domains = new Set(candidates.map((address) => address.split("@")[1]));
+	return {
+		id: hashEventId(
+			JSON.stringify([
+				"ses-complaint",
+				params.configurationSetName,
+				params.feedbackId,
+			]),
+		),
+		failedRecipient: candidates.length === 1 ? candidates[0] : "",
+		failedRecipientDomain: domains.size === 1 ? [...domains][0] : null,
+		metadata: JSON.stringify({
+			feedbackId: params.feedbackId,
+			complainedRecipients: candidates,
+		}),
+	};
 }
 
 export function getDeliveryEventDedupeKey(
@@ -72,33 +105,83 @@ export function getDeliveryEventDedupeKey(
 	return buildDeliveryEventIdentityKey(event) || `id:${event.id}`;
 }
 
+function complaintCandidates(metadata?: string | null): string[] | null {
+	if (!metadata) return null;
+	try {
+		const candidates: unknown = JSON.parse(metadata)?.complainedRecipients;
+		return Array.isArray(candidates) &&
+			candidates.every((c) => typeof c === "string")
+			? candidates
+			: null;
+	} catch {
+		return null;
+	}
+}
+
 export function countUniqueDeliveryEvents(
 	events: Array<DeliveryEventIdentity & { id: string }>,
-): { bounces: number; complaints: number } {
-	const uniqueEvents = new Map<
-		string,
-		DeliveryEventIdentity & { id: string }
-	>();
-	let bounces = 0;
-	let complaints = 0;
-
+) {
+	const hardBounces = new Set<string>();
+	const reports = new Map<string, Set<string>>();
+	const legacy = new Map<string, Set<string>>();
+	const reportedRecipients = new Map<string, Set<string>>();
 	for (const event of events) {
-		const key = getDeliveryEventDedupeKey(event);
-		const existing = uniqueEvents.get(key);
-		if (!existing || event.bounceType === "hard") {
-			uniqueEvents.set(key, event);
-		}
-	}
-
-	for (const event of uniqueEvents.values()) {
 		if (event.eventType === "bounce" && event.bounceType === "hard") {
-			bounces++;
-		} else if (event.eventType === "complaint") {
-			complaints++;
+			hardBounces.add(getDeliveryEventDedupeKey(event));
+		}
+		if (event.eventType !== "complaint") continue;
+
+		const message = normalizeDeliveryEventMessageId(event.originalMessageId);
+		const legacyGroup = (address: string) =>
+			message
+				? JSON.stringify([message, address.split("@")[1]])
+				: JSON.stringify([event.dsnEmailId || event.id]);
+		const candidates = complaintCandidates(event.metadata);
+		if (candidates) {
+			reports.set(event.id, new Set(candidates));
+			for (const candidate of candidates) {
+				const key = legacyGroup(candidate);
+				const known = reportedRecipients.get(key) ?? new Set<string>();
+				known.add(candidate);
+				reportedRecipients.set(key, known);
+			}
+		} else {
+			const address = normalizeDeliveryEventRecipient(event.failedRecipient);
+			const key = legacyGroup(address);
+			const recipients = legacy.get(key) ?? new Set<string>();
+			if (address) recipients.add(address);
+			legacy.set(key, recipients);
+		}
+	}
+	for (const [key, recipients] of legacy) {
+		const known = reportedRecipients.get(key);
+		if (!known || ![...recipients].every((recipient) => known.has(recipient))) {
+			reports.set(key, recipients);
 		}
 	}
 
-	return { bounces, complaints };
+	const confirmed = new Set<string>();
+	let possibleSingleComplainant: Set<string> | undefined;
+	for (const recipients of reports.values()) {
+		if (!recipients.size) continue;
+		if (recipients.size === 1) confirmed.add([...recipients][0]);
+		if (!possibleSingleComplainant) {
+			possibleSingleComplainant = new Set(recipients);
+		} else {
+			for (const recipient of possibleSingleComplainant) {
+				if (!recipients.has(recipient))
+					possibleSingleComplainant.delete(recipient);
+			}
+		}
+	}
+	const minimumDistinct = possibleSingleComplainant?.size === 0 ? 2 : 1;
+	return {
+		bounces: hardBounces.size,
+		complaints: reports.size,
+		uniqueComplaintRecipients: possibleSingleComplainant
+			? Math.max(confirmed.size, minimumDistinct)
+			: 0,
+	};
 }
 
 export async function insertDeliveryEventOnce(

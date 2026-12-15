@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
 	buildDeliveryEventId,
 	buildDeliveryEventIdentityKey,
+	buildSesComplaintReport,
 	countUniqueDeliveryEvents,
 	getDeliveryEventDedupeKey,
 } from "@/lib/email-management/delivery-event-dedupe";
@@ -60,7 +61,88 @@ describe("delivery event deduplication", () => {
 			},
 		]);
 
-		expect(counts).toEqual({ bounces: 1, complaints: 1 });
+		expect(counts).toEqual({
+			bounces: 1,
+			complaints: 1,
+			uniqueComplaintRecipients: 1,
+		});
+	});
+
+	it("counts one legacy redacted complaint even if SNS retries it after upgrade", () => {
+		const candidates = Array.from(
+			{ length: 6 },
+			(_, i) => `user${i}@example.com`,
+		);
+		const legacy = candidates.map((failedRecipient, i) => ({
+			id: `evt_${i}`,
+			eventType: "complaint",
+			originalMessageId: "<SES-MESSAGE>",
+			failedRecipient,
+		}));
+		const report = {
+			eventType: "complaint",
+			originalMessageId: "ses-message",
+			...buildSesComplaintReport({
+				configurationSetName: "test",
+				feedbackId: "feedback",
+				recipients: candidates,
+			}),
+		};
+		expect(report.failedRecipient).toBe("");
+		expect(report.failedRecipientDomain).toBe("example.com");
+		for (const rows of [legacy, [report], [...legacy, report]]) {
+			expect(countUniqueDeliveryEvents(rows)).toEqual({
+				bounces: 0,
+				complaints: 1,
+				uniqueComplaintRecipients: 1,
+			});
+		}
+	});
+
+	it("counts separate feedback on one message, without inventing distinct complainants", () => {
+		const report = {
+			eventType: "complaint",
+			originalMessageId: "message",
+			...buildSesComplaintReport({
+				configurationSetName: "test",
+				feedbackId: "first",
+				recipients: ["a@example.com", "b@example.com"],
+			}),
+		};
+		const retry = {
+			...report,
+			...buildSesComplaintReport({
+				configurationSetName: "test",
+				feedbackId: "first",
+				recipients: ["B@example.com", "a@example.com"],
+			}),
+		};
+		const next = {
+			...report,
+			...buildSesComplaintReport({
+				configurationSetName: "test",
+				feedbackId: "second",
+				recipients: ["b@example.com"],
+			}),
+		};
+		expect(countUniqueDeliveryEvents([report, retry, next])).toEqual({
+			bounces: 0,
+			complaints: 2,
+			uniqueComplaintRecipients: 1,
+		});
+		const distinct = {
+			...report,
+			...buildSesComplaintReport({
+				configurationSetName: "test",
+				feedbackId: "third",
+				recipients: ["c@example.com", "d@example.com"],
+			}),
+		};
+		expect(countUniqueDeliveryEvents([report, next, distinct])).toEqual({
+			bounces: 0,
+			complaints: 3,
+			uniqueComplaintRecipients: 2,
+		});
 	});
 
 	it("deduplicates DSN retries without an original message id", () => {
@@ -78,6 +160,7 @@ describe("delivery event deduplication", () => {
 		expect(countUniqueDeliveryEvents([first, retry])).toEqual({
 			bounces: 1,
 			complaints: 0,
+			uniqueComplaintRecipients: 0,
 		});
 	});
 
@@ -92,7 +175,7 @@ describe("delivery event deduplication", () => {
 					failedRecipient: "person@example.com",
 				},
 			]),
-		).toEqual({ bounces: 0, complaints: 0 });
+		).toEqual({ bounces: 0, complaints: 0, uniqueComplaintRecipients: 0 });
 	});
 
 	it("prefers a hard-bounce classification across duplicate sources", () => {
@@ -113,7 +196,7 @@ describe("delivery event deduplication", () => {
 					failedRecipient: "Person <PERSON@example.com>",
 				},
 			]),
-		).toEqual({ bounces: 1, complaints: 0 });
+		).toEqual({ bounces: 1, complaints: 0, uniqueComplaintRecipients: 0 });
 	});
 
 	it("falls back to the row id without a message id", () => {
