@@ -132,22 +132,19 @@ export function countUniqueDeliveryEvents(
 		if (event.eventType !== "complaint") continue;
 
 		const message = normalizeDeliveryEventMessageId(event.originalMessageId);
-		const legacyGroup = (address: string) =>
-			message
-				? JSON.stringify([message, address.split("@")[1]])
-				: JSON.stringify([event.dsnEmailId || event.id]);
+		const key = message
+			? `message:${message}`
+			: event.dsnEmailId
+				? `dsn:${event.dsnEmailId}`
+				: `row:${event.id}`;
 		const candidates = complaintCandidates(event.metadata);
 		if (candidates) {
 			reports.set(event.id, new Set(candidates));
-			for (const candidate of candidates) {
-				const key = legacyGroup(candidate);
-				const known = reportedRecipients.get(key) ?? new Set<string>();
-				known.add(candidate);
-				reportedRecipients.set(key, known);
-			}
+			const known = reportedRecipients.get(key) ?? new Set<string>();
+			for (const candidate of candidates) known.add(candidate);
+			reportedRecipients.set(key, known);
 		} else {
 			const address = normalizeDeliveryEventRecipient(event.failedRecipient);
-			const key = legacyGroup(address);
 			const recipients = legacy.get(key) ?? new Set<string>();
 			if (address) recipients.add(address);
 			legacy.set(key, recipients);

@@ -68,10 +68,10 @@ describe("delivery event deduplication", () => {
 		});
 	});
 
-	it("counts one legacy redacted complaint even if SNS retries it after upgrade", () => {
+	it("keeps legacy candidates together across domains and retries after upgrade", () => {
 		const candidates = Array.from(
 			{ length: 6 },
-			(_, i) => `user${i}@example.com`,
+			(_, i) => `user${i}@${i === 0 ? "example.org" : "example.com"}`,
 		);
 		const legacy = candidates.map((failedRecipient, i) => ({
 			id: `evt_${i}`,
@@ -89,7 +89,7 @@ describe("delivery event deduplication", () => {
 			}),
 		};
 		expect(report.failedRecipient).toBe("");
-		expect(report.failedRecipientDomain).toBe("example.com");
+		expect(report.failedRecipientDomain).toBeNull();
 		for (const rows of [legacy, [report], [...legacy, report]]) {
 			expect(countUniqueDeliveryEvents(rows)).toEqual({
 				bounces: 0,

@@ -792,32 +792,32 @@ async function handleSESBounceOrComplaint(
 		};
 		if (event.eventType === "complaint" && event.complaint) {
 			const { feedbackId, complainedRecipients } = event.complaint;
-			const result = await processSESEvent({
-				...mail,
-				eventType: "complaint",
-				feedbackId: feedbackId?.trim() || notificationId,
-				recipients: complainedRecipients.map((r) => r.emailAddress),
-			});
-			console.log(
-				`Processed one complaint report with ${complainedRecipients.length} possible recipient(s); stored: ${result.stored}`,
+			await processSESEvent(
+				{
+					...mail,
+					eventType: "complaint",
+					feedbackId: feedbackId?.trim() || notificationId,
+					recipients: complainedRecipients.map((r) => r.emailAddress),
+				},
+				handleRateAlert,
 			);
-			for (const alert of result.alerts) {
-				await handleRateAlert(alert, configSetName);
-			}
+			console.log(
+				`Processed one complaint report with ${complainedRecipients.length} possible recipient(s)`,
+			);
 		} else if (event.eventType === "bounce" && event.bounce) {
 			const { bounceType, bounceSubType, bouncedRecipients } = event.bounce;
 			for (const recipient of bouncedRecipients) {
-				const result = await processSESEvent({
-					...mail,
-					eventType: "bounce",
-					recipient: recipient.emailAddress,
-					bounceType: mapSESBounceType(bounceType),
-					bounceSubType,
-					diagnosticCode: recipient.diagnosticCode,
-				});
-				for (const alert of result.alerts) {
-					await handleRateAlert(alert, configSetName);
-				}
+				await processSESEvent(
+					{
+						...mail,
+						eventType: "bounce",
+						recipient: recipient.emailAddress,
+						bounceType: mapSESBounceType(bounceType),
+						bounceSubType,
+						diagnosticCode: recipient.diagnosticCode,
+					},
+					handleRateAlert,
+				);
 			}
 		}
 	} catch (error) {
@@ -825,6 +825,7 @@ async function handleSESBounceOrComplaint(
 			"❌ handleSESBounceOrComplaint - Error processing event:",
 			error,
 		);
+		if (event.eventType === "complaint") throw error;
 	}
 }
 
@@ -884,10 +885,7 @@ async function handleRateAlert(alert: RateAlert, configSetName: string) {
 		// Look up tenant owner
 		const tenantOwner = await getTenantOwnerByConfigurationSet(configSetName);
 		if (!tenantOwner) {
-			console.log(
-				`❌ handleRateAlert - No tenant owner found for: ${configSetName}`,
-			);
-			return;
+			throw new Error("No tenant owner for rate alert");
 		}
 
 		const rateDisplay = `${(alert.currentRate * 100).toFixed(2)}%`;
@@ -899,7 +897,7 @@ async function handleRateAlert(alert: RateAlert, configSetName: string) {
 			console.log(
 				"⏭️ handleRateAlert - Tenant already suspended; skipping repeat enforcement",
 			);
-			return;
+			return false;
 		}
 
 		// Send Slack notification
@@ -948,6 +946,7 @@ async function handleRateAlert(alert: RateAlert, configSetName: string) {
 				console.error(
 					`❌ handleRateAlert - Failed to suspend sending: ${suspendResult.error}`,
 				);
+				throw new Error("Failed to suspend sending");
 			}
 		}
 
@@ -965,17 +964,21 @@ async function handleRateAlert(alert: RateAlert, configSetName: string) {
 			sendingPaused: sendingSuspended,
 		});
 
+		if (emailResult.skipped) return false;
 		if (emailResult.success) {
 			console.log(
 				`✅ handleRateAlert - Alert email sent to: ${tenantOwner.userEmail}`,
 			);
+			return true;
 		} else {
 			console.error(
 				`❌ handleRateAlert - Failed to send alert email: ${emailResult.error}`,
 			);
+			return false;
 		}
 	} catch (error) {
 		console.error("❌ handleRateAlert - Error handling alert:", error);
+		return null;
 	}
 }
 
