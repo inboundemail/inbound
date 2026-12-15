@@ -19,6 +19,7 @@ import {
 	getTenantRates,
 	processSESEvent,
 	type RateAlert,
+	type SesReputationEvent,
 } from "@/lib/ses-monitoring/rate-tracker";
 
 // Slack webhook for admin notifications
@@ -97,12 +98,12 @@ interface SESEvent {
 		reportingMTA: string;
 	};
 	complaint?: {
-		complainedRecipients: Array<{
+		complainedRecipients?: Array<{
 			emailAddress: string;
 		}>;
 		complaintSubType?: string | null;
 		timestamp: string;
-		feedbackId: string;
+		feedbackId?: string;
 		userAgent: string;
 		complaintFeedbackType: string;
 		arrivalDate: string;
@@ -237,12 +238,11 @@ export async function POST(request: NextRequest) {
 
 		// Handle SES Events - Process bounces and complaints for rate tracking
 		if (parsedNotification.sesEvents) {
+			const records = parsedNotification.sesEvents.Records;
 			console.log("--- SES Events Details ---");
-			console.log(
-				`Received ${parsedNotification.sesEvents.Records.length} SES event(s)`,
-			);
+			console.log(`Received ${records.length} SES event(s)`);
 
-			for (const event of parsedNotification.sesEvents.Records) {
+			for (const [index, event] of records.entries()) {
 				console.log(`Event Type: ${event.eventType}`);
 				console.log(
 					`Configuration Set: ${event.mail.configurationSetName || "N/A"}`,
@@ -266,7 +266,10 @@ export async function POST(request: NextRequest) {
 					(event.eventType === "bounce" || event.eventType === "complaint") &&
 					event.mail.configurationSetName
 				) {
-					await handleSESBounceOrComplaint(event);
+					await handleSESBounceOrComplaint(
+						event,
+						`sns:${parsedNotification.messageId}:${index}`,
+					);
 				}
 			}
 		}
@@ -772,7 +775,10 @@ function mapSESBounceType(
  * Handle SES bounce or complaint events
  * Stores the event and triggers alerts if rate thresholds are exceeded
  */
-async function handleSESBounceOrComplaint(event: SESEvent) {
+async function handleSESBounceOrComplaint(
+	event: SESEvent,
+	notificationId: string,
+) {
 	try {
 		const configSetName = event.mail.configurationSetName;
 		if (!configSetName) {
@@ -786,46 +792,43 @@ async function handleSESBounceOrComplaint(event: SESEvent) {
 			`📊 handleSESBounceOrComplaint - Processing ${event.eventType} for ${configSetName}`,
 		);
 
-		// Get recipients from bounce or complaint
-		let recipients: string[] = [];
-		let bounceType: "hard" | "soft" | "transient" | undefined;
-		let bounceSubType: string | undefined;
-		let diagnosticCode: string | undefined;
-
-		if (event.eventType === "bounce" && event.bounce) {
-			recipients = event.bounce.bouncedRecipients.map((r) => r.emailAddress);
-			bounceType = mapSESBounceType(event.bounce.bounceType);
-			bounceSubType = event.bounce.bounceSubType;
-			diagnosticCode = event.bounce.bouncedRecipients[0]?.diagnosticCode;
-		} else if (event.eventType === "complaint" && event.complaint) {
-			recipients = event.complaint.complainedRecipients.map(
-				(r) => r.emailAddress,
-			);
-		}
-
-		// Process each recipient
-		for (const recipient of recipients) {
-			const result = await processSESEvent({
-				eventType: event.eventType as "bounce" | "complaint",
-				configurationSetName: configSetName,
-				messageId: event.mail.messageId,
-				recipient,
-				bounceType,
-				bounceSubType,
-				diagnosticCode,
-				timestamp: new Date(event.mail.timestamp),
+		const mail = {
+			configurationSetName: configSetName,
+			messageId: event.mail.messageId,
+			timestamp: new Date(event.mail.timestamp),
+		};
+		const reports: SesReputationEvent[] = [];
+		if (event.eventType === "complaint" && event.complaint) {
+			const { feedbackId, complainedRecipients = [] } = event.complaint;
+			reports.push({
+				...mail,
+				eventType: "complaint",
+				feedbackId: feedbackId?.trim() || notificationId,
+				recipients: complainedRecipients.map((r) => r.emailAddress),
 			});
-
-			// Handle any alerts triggered by this event
-			if (result.alerts.length > 0) {
-				for (const alert of result.alerts) {
-					await handleRateAlert(alert, configSetName);
-				}
+		} else if (event.eventType === "bounce" && event.bounce) {
+			const { bounceType, bounceSubType, bouncedRecipients } = event.bounce;
+			const diagnosticCode = bouncedRecipients[0]?.diagnosticCode;
+			for (const recipient of bouncedRecipients) {
+				reports.push({
+					...mail,
+					eventType: "bounce",
+					recipient: recipient.emailAddress,
+					bounceType: mapSESBounceType(bounceType),
+					bounceSubType,
+					diagnosticCode,
+				});
 			}
 		}
 
+		for (const report of reports) {
+			const result = await processSESEvent(report);
+			for (const alert of result.alerts) {
+				await handleRateAlert(alert, configSetName);
+			}
+		}
 		console.log(
-			`✅ handleSESBounceOrComplaint - Processed ${event.eventType} for ${recipients.length} recipient(s)`,
+			`✅ handleSESBounceOrComplaint - Processed ${reports.length} ${event.eventType} report(s)`,
 		);
 	} catch (error) {
 		console.error(
