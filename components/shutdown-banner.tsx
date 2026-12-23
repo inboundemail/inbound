@@ -1,6 +1,7 @@
 "use client";
 
 import { useSelectedLayoutSegment } from "next/navigation";
+import { isServiceEnded } from "@/lib/shutdown";
 import { cn } from "@/lib/utils";
 
 const MIGRATION_GUIDE_URL = "https://nightmail.dev/docs/migrate-from-inbound";
@@ -16,7 +17,9 @@ export function ShutdownBanner({ className }: { className?: string }) {
 			)}
 		>
 			<strong className="font-semibold">
-				Inbound is shutting down on January 6, 2027.
+				{isServiceEnded()
+					? "Inbound closed on January 6. You can read and export your mail until February 5."
+					: "Inbound is shutting down on January 6, 2027."}
 			</strong>
 			<a
 				href={MIGRATION_GUIDE_URL}

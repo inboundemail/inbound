@@ -9,6 +9,7 @@ import {
   ReceiptRule,
   ReceiptAction
 } from '@aws-sdk/client-ses'
+import { isServiceEnded } from '@/lib/shutdown'
 
 export interface EmailReceiptConfig {
   domain: string
@@ -388,6 +389,8 @@ export class AWSSESReceiptRuleManager {
    * Set the active rule set
    */
   private async setActiveRuleSet(ruleSetName: string): Promise<void> {
+    // Receiving is turned off by deactivating the rule set when the service ends; never turn it back on.
+    if (isServiceEnded()) return
     await this.sesClient.send(new SetActiveReceiptRuleSetCommand({
       RuleSetName: ruleSetName
     }))

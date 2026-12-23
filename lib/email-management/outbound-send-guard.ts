@@ -23,8 +23,10 @@ import {
 	parseMailbox,
 } from "@/lib/email-management/agent-email-helper";
 import { sendHarkNotification } from "@/lib/notifications/hark";
+import { isServiceEnded, SERVICE_ENDED_ERROR } from "@/lib/shutdown";
 
 type GuardReasonCode =
+	| "service_ended"
 	| "user_not_found"
 	| "user_banned"
 	| "domain_not_verified"
@@ -354,6 +356,10 @@ export async function enforceOutboundSendGuard(
 	input: OutboundSendGuardInput,
 ): Promise<OutboundSendGuardResult> {
 	const { userId, fromAddress, fromDomain, isAgentEmail, recipients } = input;
+
+	if (isServiceEnded()) {
+		return deny(410, SERVICE_ENDED_ERROR, "service_ended");
+	}
 
 	const parsedFrom = parseMailbox(fromAddress);
 	if (
