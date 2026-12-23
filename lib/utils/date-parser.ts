@@ -5,6 +5,8 @@
  * - ISO 8601: "2024-08-05T11:52:01.858Z"
  */
 
+import { isServiceEnded } from '@/lib/shutdown'
+
 export interface ParsedScheduleDate {
   date: Date
   timezone: string
@@ -193,6 +195,13 @@ export function validateScheduledDate(date: Date, minMinutesFromNow: number = 1)
     return {
       isValid: false,
       error: 'Scheduled time cannot be more than 1 year in the future'
+    }
+  }
+
+  if (isServiceEnded(date)) {
+    return {
+      isValid: false,
+      error: 'Scheduled time must be before inbound.new closes at the end of January 6, 2027 (Eastern). Schedule later emails with Nightmail: https://nightmail.dev/docs/migrate-from-inbound'
     }
   }
   
